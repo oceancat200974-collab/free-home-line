@@ -57,6 +57,7 @@
 // SELFHEAL_DEGRADE=0 restores the pre-revision watchdog exactly.
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const tls = require('tls');
 const { WebSocketServer } = require('ws');
 
@@ -260,7 +261,12 @@ function fetchConfig(url, redirectsLeft) {
         const next = {};
         for (const [id, l] of Object.entries(cfg.lines || {})) {
           const ub = uuidBytes(l.uuid);
-          if (ub && l.path && l.ur_host && l.ur_port) {
+          if (!ub || !l.path) continue;
+          if (l.direct) {
+            // Direct-dial line: dial the target from this host with no
+            // upstream proxy (front hop for JP/KR OpenVPN nodes).
+            next[l.path] = { uuidBuf: ub, direct: true, id };
+          } else if (l.ur_host && l.ur_port) {
             next[l.path] = { uuidBuf: ub, ur_host: l.ur_host, ur_port: l.ur_port, id };
           }
         }
@@ -324,7 +330,7 @@ function warmEvict(key, entry) {
 }
 
 function warmRefill(line) {
-  if (!WARM_POOL || WARM_POOL_SIZE === 0) return;
+  if (!WARM_POOL || WARM_POOL_SIZE === 0 || line.direct) return;
   const key = warmKey(line);
   let pool = warmPools.get(key);
   if (!pool) { pool = []; warmPools.set(key, pool); }
@@ -372,7 +378,7 @@ function warmAcquire(line) {
 // Drop pools whose line vanished or rotated, refill the rest.
 function warmSyncPools() {
   if (!WARM_POOL) return;
-  const live = new Set(Object.values(LINES).map(warmKey));
+  const live = new Set(Object.values(LINES).filter((l) => !l.direct).map(warmKey));
   for (const [key, pool] of warmPools) {
     if (!live.has(key)) {
       for (const e of pool) if (e.sock) e.sock.destroy();
@@ -385,11 +391,69 @@ const warmSweeper = setInterval(warmSyncPools, 20000);
 if (warmSweeper.unref) warmSweeper.unref();
 
 // --- dialing ------------------------------------------------------------
-// One dial attempt: TLS (warm socket if offered) + CONNECT. cb fires
-// exactly once with (null, sock, rest) on success or (err) where
-// err.kind is 'refused' | 'error' | 'close' | 'timeout'. cancel()
-// destroys the attempt socket; a cancelled attempt never calls back.
+// Direct lines must never reach this host's private network: the uuid
+// is the only credential, so target-side SSRF into platform-internal
+// addresses is refused. Public IP literals (the JP/KR node case) and
+// ordinary public hostnames pass.
+function directTargetAllowed(host) {
+  const h = String(host).toLowerCase();
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return false;
+  const ip = net.isIP(h);
+  if (ip === 4) {
+    const [a, b] = h.split('.').map(Number);
+    if (a === 10 || a === 127 || a === 0) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    return true;
+  }
+  if (ip === 6) {
+    return !(h === '::1' || h.startsWith('fe8') || h.startsWith('fe9') ||
+             h.startsWith('fea') || h.startsWith('feb') ||
+             h.startsWith('fc') || h.startsWith('fd'));
+  }
+  return true;
+}
+
+// One dial attempt: TLS (warm socket if offered) + CONNECT, or a plain
+// TCP connect for direct lines. cb fires exactly once with
+// (null, sock, rest) on success or (err) where err.kind is
+// 'refused' | 'error' | 'close' | 'timeout'. cancel() destroys the
+// attempt socket; a cancelled attempt never calls back.
 function dialAttempt(line, host, port, cb) {
+  if (line.direct) {
+    let done = false;
+    let cancelled = false;
+    if (!directTargetAllowed(host)) {
+      const e = new Error('direct target not allowed');
+      e.kind = 'refused';
+      process.nextTick(() => { if (!cancelled) cb(e); });
+      return { cancel() { cancelled = true; } };
+    }
+    const sock = net.connect({ host, port, autoSelectFamily: true });
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      if (err) { sock.destroy(); cb(err); return; }
+      sock.removeAllListeners('error');
+      sock.removeAllListeners('close');
+      cb(null, sock, Buffer.alloc(0));
+    };
+    const fail = (kind, msg) => { const e = new Error(msg); e.kind = kind; finish(e); };
+    sock.on('connect', () => { if (!cancelled) finish(null); });
+    sock.on('error', (e) => { if (!done && !cancelled) fail('error', e.message); });
+    sock.on('close', () => { if (!done && !cancelled) fail('close', 'direct closed'); });
+    sock.setTimeout(10000, () => { if (!done && !cancelled) fail('timeout', 'direct timeout'); });
+    return {
+      cancel() {
+        if (done) return;
+        cancelled = true;
+        done = true;
+        sock.destroy();
+      },
+    };
+  }
   let sock = warmAcquire(line);
   let done = false;
   let cancelled = false;
@@ -461,13 +525,17 @@ function dialViaProxy(line, host, port, cb, isProbe) {
     if (hedgeTimer) clearTimeout(hedgeTimer);
     for (const a of attempts) a.cancel();
     if (!isProbe) lastRealDialAt.set(line.id, Date.now());
+    // Direct-line outcomes never feed the self-heal watchdog: the
+    // target is an arbitrary volunteer node, not relay health.
     if (!err) {
-      noteDialSuccess(Date.now() - dialT0);
+      if (!line.direct) noteDialSuccess(Date.now() - dialT0);
       cb(null, sock, rest);
       return;
     }
-    if (reachable) noteDialReachable();
-    else noteDialFailure(lastKind, Date.now() - dialT0);
+    if (!line.direct) {
+      if (reachable) noteDialReachable();
+      else noteDialFailure(lastKind, Date.now() - dialT0);
+    }
     cb(err);
   };
 
@@ -608,6 +676,7 @@ function selfProbeOnce() {
   const host = SELFPROBE_TARGET.slice(0, sep);
   const port = Number(SELFPROBE_TARGET.slice(sep + 1)) || 443;
   for (const line of lines) {
+    if (line.direct) continue;
     if (probeInFlight.has(line.id)) continue;
     // Idle gate: real traffic already feeds the watchdog; probes only
     // fill sample gaps on lines with no recent real dial.
